@@ -1,0 +1,4 @@
+node_modules/
+cloudflared.exe
+tunnel_url.txt
+.env.local
