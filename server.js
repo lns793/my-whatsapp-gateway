@@ -46,6 +46,10 @@ const checkAuth = (req, res, next) => {
 
 app.use(checkAuth);
 
+function isSocketReady(session) {
+  return !!(session && session.socket && session.status === 'CONNECTED' && session.socket.ws && session.socket.ws.readyState === 1);
+}
+
 /**
  * Initialize or retrieve a WhatsApp session
  */
@@ -55,15 +59,22 @@ async function startSession(sessionId) {
     fs.mkdirSync(sessionPath, { recursive: true });
   }
 
-  // If already connected with active socket, return existing session
-  if (sessions[sessionId] && sessions[sessionId].status === 'CONNECTED' && sessions[sessionId].socket) {
+  // If already connected with active OPEN socket, return existing session
+  if (isSocketReady(sessions[sessionId])) {
     return sessions[sessionId];
+  }
+
+  // If there is an existing socket that is not open, end it cleanly
+  if (sessions[sessionId]?.socket) {
+    try {
+      sessions[sessionId].socket.end(undefined);
+    } catch (_) {}
+    sessions[sessionId].socket = null;
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
   const { version } = await fetchLatestBaileysVersion();
 
-  // Check if session is already authenticated on disk
   const isAuthenticated = !!(state.creds?.me?.id);
   const savedUser = isAuthenticated ? {
     id: state.creds.me.id,
@@ -72,7 +83,7 @@ async function startSession(sessionId) {
   } : null;
 
   sessions[sessionId] = {
-    status: isAuthenticated ? 'CONNECTED' : (sessions[sessionId]?.status || 'CONNECTING'),
+    status: 'CONNECTING',
     qr: null,
     qrDataUrl: null,
     user: savedUser || sessions[sessionId]?.user || null,
@@ -103,8 +114,8 @@ async function startSession(sessionId) {
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
-    // Only set SCAN_QR if NOT already authenticated
-    if (qr && !state.creds?.me?.id) {
+    // Set SCAN_QR whenever QR is provided
+    if (qr) {
       sessions[sessionId].qr = qr;
       sessions[sessionId].status = 'SCAN_QR';
       sessions[sessionId].updatedAt = new Date().toISOString();
@@ -121,27 +132,17 @@ async function startSession(sessionId) {
       
       console.log(`[Session ${sessionId}] Connection closed. Code: ${statusCode}. Reconnecting: ${shouldReconnect}`);
 
+      sessions[sessionId].status = shouldReconnect ? 'CONNECTING' : 'DISCONNECTED';
+      sessions[sessionId].socket = null;
+      sessions[sessionId].updatedAt = new Date().toISOString();
+
       if (shouldReconnect) {
-        // Keep status as CONNECTED if authenticated so API does not falsely report disconnected
-        if (state.creds?.me?.id) {
-          sessions[sessionId].status = 'CONNECTED';
-          sessions[sessionId].user = {
-            id: state.creds.me.id,
-            name: state.creds.me.name || 'WhatsApp User',
-            phone: state.creds.me.id.split(':')[0]
-          };
-        } else {
-          sessions[sessionId].status = 'CONNECTING';
-        }
-        sessions[sessionId].updatedAt = new Date().toISOString();
-        setTimeout(() => startSession(sessionId), 2000);
+        setTimeout(() => startSession(sessionId), 3000);
       } else {
         console.log(`[Session ${sessionId}] Logged out. Clearing session files.`);
-        sessions[sessionId].status = 'DISCONNECTED';
+        sessions[sessionId].user = null;
         sessions[sessionId].qr = null;
         sessions[sessionId].qrDataUrl = null;
-        sessions[sessionId].user = null;
-        sessions[sessionId].updatedAt = new Date().toISOString();
         try {
           fs.rmSync(sessionPath, { recursive: true, force: true });
         } catch (err) {
@@ -270,23 +271,25 @@ router.post('/message/send-text', async (req, res) => {
     }
 
     let session = sessions[sessionId];
-    if (!session) {
+    if (!isSocketReady(session)) {
       await startSession(sessionId);
       session = sessions[sessionId];
     }
 
-    // Wait up to 5 seconds if briefly reconnecting
+    // Wait up to 8 seconds if briefly reconnecting
     let waitCount = 0;
-    while ((!session || !session.socket || session.status !== 'CONNECTED') && waitCount < 10) {
+    while (!isSocketReady(session) && waitCount < 16) {
       await delay(500);
       waitCount++;
       session = sessions[sessionId];
     }
 
-    if (!session || !session.socket) {
+    if (!isSocketReady(session)) {
       return res.status(400).json({
         success: false,
-        error: `Session "${sessionId}" is not connected to WhatsApp. Status: ${session?.status || 'NOT_FOUND'}`
+        error: session?.status === 'SCAN_QR'
+            ? 'WhatsApp session expired or logged out. Please scan QR code in the dashboard to re-link your device.'
+            : `WhatsApp connection is currently ${session?.status || 'DISCONNECTED'}. Please ensure WhatsApp is linked and try again.`
       });
     }
 
@@ -315,22 +318,24 @@ router.post('/message/send-media', async (req, res) => {
     }
 
     let session = sessions[sessionId];
-    if (!session) {
+    if (!isSocketReady(session)) {
       await startSession(sessionId);
       session = sessions[sessionId];
     }
 
     let waitCount = 0;
-    while ((!session || !session.socket || session.status !== 'CONNECTED') && waitCount < 10) {
+    while (!isSocketReady(session) && waitCount < 16) {
       await delay(500);
       waitCount++;
       session = sessions[sessionId];
     }
 
-    if (!session || !session.socket) {
+    if (!isSocketReady(session)) {
       return res.status(400).json({
         success: false,
-        error: `Session "${sessionId}" is not connected to WhatsApp.`
+        error: session?.status === 'SCAN_QR'
+            ? 'WhatsApp session expired or logged out. Please scan QR code in the dashboard to re-link your device.'
+            : `WhatsApp connection is currently ${session?.status || 'DISCONNECTED'}. Please ensure WhatsApp is linked and try again.`
       });
     }
 
