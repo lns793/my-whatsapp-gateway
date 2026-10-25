@@ -56,13 +56,19 @@ app.use(checkAuth);
  * Check if a session has an active, connected WebSocket
  */
 function isSocketReady(session) {
-  return !!(
-    session &&
-    session.socket &&
-    session.status === 'CONNECTED' &&
-    session.socket.ws &&
-    session.socket.ws.readyState === 1
-  );
+  if (!session || !session.socket || session.status !== 'CONNECTED') {
+    return false;
+  }
+  // Check Baileys WebSocketClient isOpen getter
+  if (session.socket.ws) {
+    if (typeof session.socket.ws.isOpen === 'boolean') {
+      return session.socket.ws.isOpen;
+    }
+    if (session.socket.ws.socket && typeof session.socket.ws.socket.readyState === 'number') {
+      return session.socket.ws.socket.readyState === 1;
+    }
+  }
+  return true;
 }
 
 // ======================== CLOUD STORAGE SYNC ========================
