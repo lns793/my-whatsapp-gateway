@@ -8,19 +8,20 @@ const https = require('https');
 const http = require('http');
 require('dotenv').config();
 
-const {
-  default: makeWASocket,
-  useMultiFileAuthState,
-  DisconnectReason,
-  fetchLatestBaileysVersion,
-  Browsers,
-  delay
-} = require('@whiskeysockets/baileys');
+let _baileys;
+async function getBaileys() {
+  if (!_baileys) {
+    _baileys = await import('@whiskeysockets/baileys');
+  }
+  return _baileys;
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const API_SECRET = process.env.GATEWAY_SECRET || 'my_whatsapp_gateway_secret_2026';
-const HOSTINGER_API_URL = process.env.HOSTINGER_API_URL || 'https://silver-woodcock-274602.hostingersite.com/php_api';
+const HOSTINGER_API_URL = process.env.HOSTINGER_API_URL || 'https://whatsapp.myronyxcorp.com/php_api';
 
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
@@ -34,14 +35,13 @@ if (!fs.existsSync(SESSIONS_DIR)) {
 
 // In-memory registries and locks
 const sessions = {};
-const startingSessions = {}; // Promise lock to avoid concurrent socket initialization
-const reconnectTimers = {};  // Prevents multiple queued reconnection timers
-const backupTimers = {};     // Debounce timers for cloud sync
+const startingSessions = {};
+const reconnectTimers = {};
+const backupTimers = {};
 
 // Auth Middleware (allows /health freely)
 const checkAuth = (req, res, next) => {
   if (req.path === '/health') return next();
-  
   if (!API_SECRET) return next();
   const providedSecret = req.headers['x-gateway-secret'] || req.query.secret;
   if (providedSecret !== API_SECRET) {
@@ -52,14 +52,10 @@ const checkAuth = (req, res, next) => {
 
 app.use(checkAuth);
 
-/**
- * Check if a session has an active, connected WebSocket
- */
 function isSocketReady(session) {
   if (!session || !session.socket || session.status !== 'CONNECTED') {
     return false;
   }
-  // Check Baileys WebSocketClient isOpen getter
   if (session.socket.ws) {
     if (typeof session.socket.ws.isOpen === 'boolean') {
       return session.socket.ws.isOpen;
@@ -73,15 +69,11 @@ function isSocketReady(session) {
 
 // ======================== CLOUD STORAGE SYNC ========================
 
-/**
- * Restore session auth files from Hostinger MySQL if local folder is empty or missing
- */
 async function restoreSessionFromCloud(sessionId) {
   try {
     const sessionPath = path.join(SESSIONS_DIR, sessionId);
     const credsPath = path.join(sessionPath, 'creds.json');
 
-    // If local creds already exist, no need to download
     if (fs.existsSync(credsPath)) {
       const stats = fs.statSync(credsPath);
       if (stats.size > 200) {
@@ -93,7 +85,7 @@ async function restoreSessionFromCloud(sessionId) {
 
     console.log(`[Cloud Sync] Checking Hostinger MySQL for saved session: ${sessionId}...`);
     const syncUrl = `${HOSTINGER_API_URL.replace(/\/+$/, '')}/api/session/sync-auth.php?session_key=${encodeURIComponent(sessionId)}`;
-    
+
     const res = await fetch(syncUrl, {
       method: 'GET',
       headers: {
@@ -119,7 +111,7 @@ async function restoreSessionFromCloud(sessionId) {
         fs.writeFileSync(filePath, typeof content === 'string' ? content : JSON.stringify(content), 'utf8');
       }
 
-      console.log(`[Cloud Sync] ✅ Successfully restored ${fileEntries.length} session files from MySQL for ${sessionId}!`);
+      console.log(`[Cloud Sync] ✅ Restored ${fileEntries.length} session files for ${sessionId}`);
       return true;
     }
   } catch (err) {
@@ -128,9 +120,6 @@ async function restoreSessionFromCloud(sessionId) {
   return false;
 }
 
-/**
- * Debounced backup of session auth files to Hostinger MySQL
- */
 function scheduleCloudBackup(sessionId) {
   if (backupTimers[sessionId]) {
     clearTimeout(backupTimers[sessionId]);
@@ -169,16 +158,13 @@ function scheduleCloudBackup(sessionId) {
         })
       });
 
-      console.log(`[Cloud Sync] ☁️ Saved session ${sessionId} (${Object.keys(files).length} files) to Hostinger MySQL`);
+      console.log(`[Cloud Sync] ☁️ Saved session ${sessionId} (${Object.keys(files).length} files)`);
     } catch (err) {
       console.warn(`[Cloud Sync] Backup warning: ${err.message}`);
     }
-  }, 2500); // 2.5s debounce batches key updates cleanly
+  }, 2500);
 }
 
-/**
- * Delete session auth files from Hostinger MySQL
- */
 async function deleteSessionFromCloud(sessionId) {
   try {
     const syncUrl = `${HOSTINGER_API_URL.replace(/\/+$/, '')}/api/session/sync-auth.php?session_key=${encodeURIComponent(sessionId)}`;
@@ -192,21 +178,15 @@ async function deleteSessionFromCloud(sessionId) {
 
 // ======================== BAILEYS SESSION CORE ========================
 
-/**
- * Initialize or retrieve a WhatsApp session with strict concurrency lock
- */
 async function startSession(sessionId) {
-  // If already connected with active socket, return existing session
   if (isSocketReady(sessions[sessionId])) {
     return sessions[sessionId];
   }
 
-  // If a connection attempt is currently in-flight, return the ongoing promise
   if (startingSessions[sessionId]) {
     return startingSessions[sessionId];
   }
 
-  // Clear any pending reconnect timers
   if (reconnectTimers[sessionId]) {
     clearTimeout(reconnectTimers[sessionId]);
     delete reconnectTimers[sessionId];
@@ -214,16 +194,21 @@ async function startSession(sessionId) {
 
   startingSessions[sessionId] = (async () => {
     try {
-      const sessionPath = path.join(SESSIONS_DIR, sessionId);
+      const {
+        default: makeWASocket,
+        useMultiFileAuthState,
+        DisconnectReason,
+        fetchLatestBaileysVersion,
+        Browsers
+      } = await getBaileys();
 
-      // Attempt to restore auth files from Hostinger MySQL if missing locally
+      const sessionPath = path.join(SESSIONS_DIR, sessionId);
       await restoreSessionFromCloud(sessionId);
 
       if (!fs.existsSync(sessionPath)) {
         fs.mkdirSync(sessionPath, { recursive: true });
       }
 
-      // Close previous inactive/dead socket if present
       if (sessions[sessionId]?.socket) {
         try {
           sessions[sessionId].socket.ev.removeAllListeners();
@@ -251,8 +236,6 @@ async function startSession(sessionId) {
         updatedAt: new Date().toISOString()
       };
 
-      // Create Baileys Socket with official Windows Desktop browser headers
-      // Windows Desktop fingerprint avoids WhatsApp anti-bot automated logouts
       const sock = makeWASocket({
         version,
         logger: pino({ level: 'silent' }),
@@ -262,16 +245,15 @@ async function startSession(sessionId) {
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
         keepAliveIntervalMs: 25000,
-        markOnlineOnConnect: false, // Prevents aggressive presence spam that triggers bot flags
+        markOnlineOnConnect: false,
         emitOwnEvents: false,
         generateHighQualityLinkPreview: false,
-        syncFullHistory: false,      // Ultra light & fast initialization
+        syncFullHistory: false,
         retryRequestDelayMs: 500
       });
 
       sessions[sessionId].socket = sock;
 
-      // Handle credential updates and persist to cloud MySQL
       sock.ev.on('creds.update', async () => {
         try {
           await saveCreds();
@@ -281,11 +263,9 @@ async function startSession(sessionId) {
         }
       });
 
-      // Handle connection updates
       sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
 
-        // QR Code generated
         if (qr) {
           sessions[sessionId].qr = qr;
           sessions[sessionId].status = 'SCAN_QR';
@@ -297,34 +277,29 @@ async function startSession(sessionId) {
           }
         }
 
-        // Connection Closed
         if (connection === 'close') {
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const isExplicitLogout = statusCode === DisconnectReason.loggedOut;
-          
+
           console.log(`[Session ${sessionId}] Connection closed. StatusCode: ${statusCode}. Explicit Logout: ${isExplicitLogout}`);
 
           sessions[sessionId].status = isExplicitLogout ? 'DISCONNECTED' : 'CONNECTING';
           sessions[sessionId].socket = null;
           sessions[sessionId].updatedAt = new Date().toISOString();
 
-          // Handle reconnection based on status code
           if (statusCode === DisconnectReason.restartRequired) {
-            // Code 515: Restart required immediately during key agreement
-            console.log(`[Session ${sessionId}] Restart required (Code 515). Reconnecting immediately...`);
+            console.log(`[Session ${sessionId}] Restart required (515). Reconnecting immediately...`);
             startSession(sessionId).catch(console.error);
           } else if (!isExplicitLogout) {
-            // Network drop, timeout (408), connection closed (428), bad session (500), or connection replaced (440)
             const delayMs = (statusCode === DisconnectReason.connectionReplaced) ? 5000 : 3000;
             console.log(`[Session ${sessionId}] Scheduling reconnect in ${delayMs}ms...`);
-            
+
             if (reconnectTimers[sessionId]) clearTimeout(reconnectTimers[sessionId]);
             reconnectTimers[sessionId] = setTimeout(() => {
               delete reconnectTimers[sessionId];
               startSession(sessionId).catch(console.error);
             }, delayMs);
           } else {
-            // Only clear state if WhatsApp explicitly terminated the link
             console.log(`[Session ${sessionId}] WhatsApp reported logged out. Device unlinked.`);
             sessions[sessionId].user = null;
             sessions[sessionId].qr = null;
@@ -347,8 +322,6 @@ async function startSession(sessionId) {
             phone: user?.id ? user.id.split(':')[0] : ''
           };
           sessions[sessionId].updatedAt = new Date().toISOString();
-
-          // Trigger immediate backup to ensure fresh handshake keys are stored in MySQL
           scheduleCloudBackup(sessionId);
         }
       });
@@ -362,7 +335,6 @@ async function startSession(sessionId) {
   return startingSessions[sessionId];
 }
 
-// Format phone number to WhatsApp JID
 function formatJid(phone) {
   let cleaned = phone.toString().replace(/[^0-9]/g, '');
   if (!cleaned.endsWith('@s.whatsapp.net')) {
@@ -371,10 +343,20 @@ function formatJid(phone) {
   return cleaned;
 }
 
+async function resolveRecipientJid(sock, phone) {
+  const cleaned = phone.toString().replace(/[^0-9]/g, '');
+  try {
+    const res = await sock.onWhatsApp(cleaned);
+    if (Array.isArray(res) && res[0]?.exists && res[0]?.jid) {
+      return res[0].jid;
+    }
+  } catch (_) {}
+  return formatJid(cleaned);
+}
+
 // ======================== API ROUTES ========================
 const router = express.Router();
 
-// Health check & Keep-Alive (Crucial for Cloud Services and Hostinger Cron)
 router.get('/health', (req, res) => {
   res.json({
     status: 'ok',
@@ -389,13 +371,10 @@ router.get('/health', (req, res) => {
   });
 });
 
-// Start a session or retrieve QR
 router.post('/session/start', async (req, res) => {
   try {
     const sessionId = req.body.sessionId || 'default';
     await startSession(sessionId);
-
-    // Short wait to ensure QR or connection state is ready
     await delay(1200);
 
     const session = sessions[sessionId];
@@ -412,7 +391,6 @@ router.post('/session/start', async (req, res) => {
   }
 });
 
-// Get session status and live QR
 router.get('/session/status/:sessionId', async (req, res) => {
   const { sessionId } = req.params;
   let session = sessions[sessionId];
@@ -443,7 +421,6 @@ router.get('/session/status/:sessionId', async (req, res) => {
   });
 });
 
-// Get raw QR image
 router.get('/session/qr/:sessionId', async (req, res) => {
   const { sessionId } = req.params;
   const session = sessions[sessionId];
@@ -461,7 +438,6 @@ router.get('/session/qr/:sessionId', async (req, res) => {
   }
 });
 
-// Send Text Message
 router.post('/message/send-text', async (req, res) => {
   try {
     const { sessionId = 'default', to, text } = req.body;
@@ -476,7 +452,6 @@ router.post('/message/send-text', async (req, res) => {
       session = sessions[sessionId];
     }
 
-    // Wait up to 10 seconds if briefly reconnecting
     let waitCount = 0;
     while (!isSocketReady(session) && waitCount < 20) {
       await delay(500);
@@ -488,12 +463,12 @@ router.post('/message/send-text', async (req, res) => {
       return res.status(400).json({
         success: false,
         error: session?.status === 'SCAN_QR'
-            ? 'WhatsApp session expired or logged out. Please scan QR code in dashboard to re-link your device.'
-            : `WhatsApp connection is currently ${session?.status || 'DISCONNECTED'}. Please ensure WhatsApp is linked and try again.`
+          ? 'WhatsApp session expired or logged out. Please scan QR code in dashboard to re-link your device.'
+          : `WhatsApp connection is currently ${session?.status || 'DISCONNECTED'}. Please ensure WhatsApp is linked and try again.`
       });
     }
 
-    const recipientJid = formatJid(to);
+    const recipientJid = await resolveRecipientJid(session.socket, to);
     const result = await session.socket.sendMessage(recipientJid, { text });
 
     res.json({
@@ -508,7 +483,6 @@ router.post('/message/send-text', async (req, res) => {
   }
 });
 
-// Send Media (Image, PDF, Document, Video)
 router.post('/message/send-media', async (req, res) => {
   try {
     const { sessionId = 'default', to, mediaUrl, caption = '', fileName = 'document.pdf', mediaType = 'image' } = req.body;
@@ -534,18 +508,19 @@ router.post('/message/send-media', async (req, res) => {
       return res.status(400).json({
         success: false,
         error: session?.status === 'SCAN_QR'
-            ? 'WhatsApp session expired or logged out. Please scan QR code in dashboard to re-link your device.'
-            : `WhatsApp connection is currently ${session?.status || 'DISCONNECTED'}. Please ensure WhatsApp is linked and try again.`
+          ? 'WhatsApp session expired or logged out. Please scan QR code in dashboard to re-link your device.'
+          : `WhatsApp connection is currently ${session?.status || 'DISCONNECTED'}. Please ensure WhatsApp is linked and try again.`
       });
     }
 
-    const recipientJid = formatJid(to);
+    const recipientJid = await resolveRecipientJid(session.socket, to);
+    const isPdf = mediaUrl.toLowerCase().split('?')[0].endsWith('.pdf');
     let messagePayload = {};
 
-    if (mediaType === 'image') {
-      messagePayload = { image: { url: mediaUrl }, caption };
-    } else if (mediaType === 'document' || mediaType === 'pdf') {
+    if (mediaType === 'document' || mediaType === 'pdf' || isPdf) {
       messagePayload = { document: { url: mediaUrl }, mimetype: 'application/pdf', fileName, caption };
+    } else if (mediaType === 'image') {
+      messagePayload = { image: { url: mediaUrl }, caption };
     } else if (mediaType === 'video') {
       messagePayload = { video: { url: mediaUrl }, caption };
     } else {
@@ -564,7 +539,6 @@ router.post('/message/send-media', async (req, res) => {
   }
 });
 
-// Explicit Logout and Disconnect
 router.post('/session/logout', async (req, res) => {
   try {
     const { sessionId = 'default' } = req.body;
@@ -586,7 +560,6 @@ router.post('/session/logout', async (req, res) => {
 
     delete sessions[sessionId];
 
-    // Remove local files
     const sessionPath = path.join(SESSIONS_DIR, sessionId);
     if (fs.existsSync(sessionPath)) {
       try {
@@ -594,7 +567,6 @@ router.post('/session/logout', async (req, res) => {
       } catch (_) {}
     }
 
-    // Remove from Hostinger MySQL cloud storage
     await deleteSessionFromCloud(sessionId);
 
     res.json({ success: true, message: `Session ${sessionId} logged out and cleaned up.` });
@@ -603,14 +575,11 @@ router.post('/session/logout', async (req, res) => {
   }
 });
 
-// Mount router on root and /gateway
 app.use('/', router);
 app.use('/gateway', router);
 
-// Restore saved sessions on boot (from local disk or cloud MySQL)
 async function restoreSavedSessions() {
   try {
-    // 1. Check local folders
     const folders = fs.readdirSync(SESSIONS_DIR, { withFileTypes: true });
     for (const item of folders) {
       if (item.isDirectory()) {
@@ -623,7 +592,6 @@ async function restoreSavedSessions() {
   }
 }
 
-// Keep-alive pinger (prevents Render/Cloud container from sleeping)
 function setupSelfPing() {
   const pingUrl = process.env.RENDER_EXTERNAL_URL || process.env.APP_URL || null;
   if (!pingUrl) return;
@@ -635,13 +603,12 @@ function setupSelfPing() {
     try {
       const client = target.startsWith('https') ? https : http;
       client.get(target, (res) => {
-        // Discard data
         res.resume();
       }).on('error', (e) => {
         console.warn(`[Keep-Alive] Ping error: ${e.message}`);
       });
     } catch (_) {}
-  }, 8 * 60 * 1000); // 8 minutes
+  }, 8 * 60 * 1000);
 }
 
 app.listen(PORT, () => {
