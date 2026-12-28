@@ -272,18 +272,45 @@ async function startSession(sessionId) {
             const jid = msg.key?.remoteJidAlt || msg.key?.remoteJid || '';
             if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
 
+            const { downloadMediaMessage } = await getBaileys();
             const phone = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
             const m = msg.message || {};
-            const text =
+            const docMsg = m.documentMessage || m.documentWithCaptionMessage?.message?.documentMessage;
+            const mediaMsg = m.imageMessage || docMsg || m.videoMessage || m.audioMessage || m.stickerMessage || null;
+            let text =
               m.conversation ||
               m.extendedTextMessage?.text ||
               m.imageMessage?.caption ||
               m.videoMessage?.caption ||
-              m.documentMessage?.caption ||
+              docMsg?.caption ||
               m.buttonsResponseMessage?.selectedDisplayText ||
               m.listResponseMessage?.title ||
               '';
-            if (!phone || !text.trim()) continue;
+
+            if (!phone || (!text.trim() && !mediaMsg)) continue;
+
+            let mediaBase64 = '';
+            let mediaMime = '';
+            let mediaName = '';
+            if (mediaMsg && typeof downloadMediaMessage === 'function') {
+              try {
+                const buf = await downloadMediaMessage(msg, 'buffer', {});
+                if (buf && buf.length > 0 && buf.length <= 6 * 1024 * 1024) {
+                  mediaBase64 = buf.toString('base64');
+                  mediaMime = mediaMsg.mimetype || 'application/octet-stream';
+                  mediaName = docMsg?.fileName || '';
+                }
+              } catch (dlErr) {
+                console.error('[Incoming Media Download Error]:', dlErr.message);
+              }
+              if (!text.trim()) {
+                if (m.imageMessage) text = '[Image]';
+                else if (docMsg) text = `[Document${mediaName ? ': ' + mediaName : ''}]`;
+                else if (m.videoMessage) text = '[Video]';
+                else if (m.audioMessage) text = '[Audio]';
+                else if (m.stickerMessage) text = '[Sticker]';
+              }
+            }
 
             let webhookUrl = sessions[sessionId]?.webhookUrl || DEFAULT_WEBHOOK_URL;
             let webhookKey = sessions[sessionId]?.webhookApiKey || '';
@@ -310,6 +337,9 @@ async function startSession(sessionId) {
                 message: text.trim(),
                 name: msg.pushName || '',
                 message_id: msg.key?.id || '',
+                media_base64: mediaBase64 || undefined,
+                media_mime: mediaMime || undefined,
+                media_name: mediaName || undefined,
               }),
             });
             console.log(`[Incoming Webhook] from=${phone} status=${whRes.status} -> ${webhookUrl}`);
