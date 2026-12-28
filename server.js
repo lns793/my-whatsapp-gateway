@@ -274,7 +274,13 @@ async function startSession(sessionId) {
 
             const { downloadMediaMessage } = await getBaileys();
             const phone = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
-            const m = msg.message || {};
+            const rawM = msg.message || {};
+            const m =
+              rawM.ephemeralMessage?.message ||
+              rawM.viewOnceMessage?.message ||
+              rawM.viewOnceMessageV2?.message ||
+              rawM.viewOnceMessageV2Extension?.message ||
+              rawM;
             const docMsg = m.documentMessage || m.documentWithCaptionMessage?.message?.documentMessage;
             const mediaMsg = m.imageMessage || docMsg || m.videoMessage || m.audioMessage || m.stickerMessage || null;
             let text =
@@ -294,7 +300,12 @@ async function startSession(sessionId) {
             let mediaName = '';
             if (mediaMsg && typeof downloadMediaMessage === 'function') {
               try {
-                const buf = await downloadMediaMessage(msg, 'buffer', {});
+                const buf = await downloadMediaMessage(
+                  { ...msg, message: m },
+                  'buffer',
+                  {},
+                  { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+                );
                 if (buf && buf.length > 0 && buf.length <= 6 * 1024 * 1024) {
                   mediaBase64 = buf.toString('base64');
                   mediaMime = mediaMsg.mimetype || 'application/octet-stream';
@@ -342,7 +353,7 @@ async function startSession(sessionId) {
                 media_name: mediaName || undefined,
               }),
             });
-            console.log(`[Incoming Webhook] from=${phone} status=${whRes.status} -> ${webhookUrl}`);
+            console.log(`[Incoming Webhook] from=${phone} status=${whRes.status} hasMedia=${!!mediaMsg} b64=${mediaBase64.length} -> ${webhookUrl}`);
           } catch (err) {
             console.error('[Incoming Webhook Error]:', err.message);
           }
