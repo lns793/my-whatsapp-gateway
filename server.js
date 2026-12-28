@@ -22,6 +22,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const API_SECRET = process.env.GATEWAY_SECRET || 'my_whatsapp_gateway_secret_2026';
 const HOSTINGER_API_URL = process.env.HOSTINGER_API_URL || 'https://whatsapp.myronyxcorp.com/php_api';
+const DEFAULT_WEBHOOK_URL = process.env.INCOMING_WEBHOOK_URL || '';
 
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
@@ -263,6 +264,60 @@ async function startSession(sessionId) {
         }
       });
 
+      sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        if (type !== 'notify' || !Array.isArray(messages)) return;
+        for (const msg of messages) {
+          try {
+            if (!msg || msg.key?.fromMe) continue;
+            const jid = msg.key?.remoteJidAlt || msg.key?.remoteJid || '';
+            if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
+
+            const phone = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
+            const m = msg.message || {};
+            const text =
+              m.conversation ||
+              m.extendedTextMessage?.text ||
+              m.imageMessage?.caption ||
+              m.videoMessage?.caption ||
+              m.documentMessage?.caption ||
+              m.buttonsResponseMessage?.selectedDisplayText ||
+              m.listResponseMessage?.title ||
+              '';
+            if (!phone || !text.trim()) continue;
+
+            let webhookUrl = sessions[sessionId]?.webhookUrl || DEFAULT_WEBHOOK_URL;
+            let webhookKey = sessions[sessionId]?.webhookApiKey || '';
+            if (!webhookUrl || !webhookKey) {
+              const whFile = path.join(sessionPath, 'webhook_config.json');
+              if (fs.existsSync(whFile)) {
+                try {
+                  const cfg = JSON.parse(fs.readFileSync(whFile, 'utf8'));
+                  webhookUrl = webhookUrl || cfg.webhookUrl || '';
+                  webhookKey = webhookKey || cfg.webhookApiKey || '';
+                } catch (_) {}
+              }
+            }
+            if (!webhookUrl) continue;
+
+            const headers = { 'Content-Type': 'application/json' };
+            if (webhookKey) headers['X-API-KEY'] = webhookKey;
+
+            await fetch(webhookUrl, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                from: phone,
+                message: text.trim(),
+                name: msg.pushName || '',
+                message_id: msg.key?.id || '',
+              }),
+            });
+          } catch (err) {
+            console.error('[Incoming Webhook Error]:', err.message);
+          }
+        }
+      });
+
       sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
 
@@ -378,6 +433,18 @@ router.post('/session/start', async (req, res) => {
     await delay(1200);
 
     const session = sessions[sessionId];
+    if (session && (req.body.webhookUrl || req.body.webhookApiKey)) {
+      session.webhookUrl = req.body.webhookUrl || session.webhookUrl || '';
+      session.webhookApiKey = req.body.webhookApiKey || session.webhookApiKey || '';
+      const whFile = path.join(SESSIONS_DIR, sessionId, 'webhook_config.json');
+      try {
+        fs.mkdirSync(path.dirname(whFile), { recursive: true });
+        fs.writeFileSync(whFile, JSON.stringify({
+          webhookUrl: session.webhookUrl,
+          webhookApiKey: session.webhookApiKey,
+        }));
+      } catch (_) {}
+    }
     res.json({
       success: true,
       sessionId,
