@@ -302,7 +302,7 @@ async function startSession(sessionId) {
             const headers = { 'Content-Type': 'application/json' };
             if (webhookKey) headers['X-API-KEY'] = webhookKey;
 
-            await fetch(webhookUrl, {
+            const whRes = await fetch(webhookUrl, {
               method: 'POST',
               headers,
               body: JSON.stringify({
@@ -312,6 +312,7 @@ async function startSession(sessionId) {
                 message_id: msg.key?.id || '',
               }),
             });
+            console.log(`[Incoming Webhook] from=${phone} status=${whRes.status} -> ${webhookUrl}`);
           } catch (err) {
             console.error('[Incoming Webhook Error]:', err.message);
           }
@@ -475,6 +476,19 @@ router.get('/session/status/:sessionId', async (req, res) => {
         user: null
       });
     }
+  }
+
+  if (session && (req.query.webhookUrl || req.query.webhookApiKey)) {
+    session.webhookUrl = req.query.webhookUrl || session.webhookUrl || '';
+    session.webhookApiKey = req.query.webhookApiKey || session.webhookApiKey || '';
+    const whFile = path.join(SESSIONS_DIR, sessionId, 'webhook_config.json');
+    try {
+      fs.mkdirSync(path.dirname(whFile), { recursive: true });
+      fs.writeFileSync(whFile, JSON.stringify({
+        webhookUrl: session.webhookUrl,
+        webhookApiKey: session.webhookApiKey,
+      }));
+    } catch (_) {}
   }
 
   res.json({
